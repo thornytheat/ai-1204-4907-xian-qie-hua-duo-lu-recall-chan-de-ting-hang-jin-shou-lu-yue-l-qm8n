@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,12 +16,22 @@ from ..core.coldchain_db import (
     ColdChainDatabase,
     atomic_write_json,
     compute_payload_digest,
+    parse_iso_utc_epoch,
+    to_iso_utc,
 )
 from .contracts import (
+    OUTBOUND_PENDING,
+    OUTBOUND_SHIPPED,
+    RECALL_ACTION_UNSHIPPED,
+    RECALL_ACTION_VOUCHER_RETAINED,
+    RELEASE_RECALLED,
+    RELEASE_RELEASED,
     ConservationAuditError,
+    LateSuspensionRecallReport,
     LedgerExportReceipt,
     LedgerRunRecord,
     LedgerSummaryReport,
+    ReleaseRecallRecord,
 )
 
 _LEDGER_SCHEMA_SQL = """
@@ -41,7 +52,10 @@ CREATE TABLE IF NOT EXISTS floral_recall_runs (
     embargo_fingerprint TEXT NOT NULL,
     route_fingerprint TEXT NOT NULL,
     policy_fingerprint TEXT NOT NULL,
-    metric_status TEXT NOT NULL
+    metric_status TEXT NOT NULL,
+    outbound_status TEXT NOT NULL DEFAULT 'PENDING_OUTBOUND',
+    release_status TEXT NOT NULL DEFAULT 'RELEASED',
+    deliverable_origin_hubs TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS floral_drop_details (
@@ -61,7 +75,30 @@ CREATE TABLE IF NOT EXISTS floral_drop_details (
 
 CREATE INDEX IF NOT EXISTS idx_drop_details_run
     ON floral_drop_details (run_id, drop_category);
+
+CREATE TABLE IF NOT EXISTS floral_release_recalls (
+    recall_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    origin_hub TEXT NOT NULL,
+    dest_hub TEXT NOT NULL,
+    window_from TEXT NOT NULL,
+    window_to TEXT NOT NULL,
+    action TEXT NOT NULL,
+    outbound_status TEXT NOT NULL,
+    reason_detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_release_recalls_run
+    ON floral_release_recalls (run_id, recall_id);
 """
+
+_RUN_COLUMN_MIGRATIONS = {
+    "outbound_status": "ALTER TABLE floral_recall_runs ADD COLUMN outbound_status TEXT NOT NULL DEFAULT 'PENDING_OUTBOUND'",
+    "release_status": "ALTER TABLE floral_recall_runs ADD COLUMN release_status TEXT NOT NULL DEFAULT 'RELEASED'",
+    "deliverable_origin_hubs": "ALTER TABLE floral_recall_runs ADD COLUMN deliverable_origin_hubs TEXT NOT NULL DEFAULT ''",
+}
 
 
 def verify_result_conservation(result: RankedBouquetResult) -> tuple[int, int, int]:
@@ -101,11 +138,24 @@ class FloralDropLedgerStore:
     def __init__(self, db: ColdChainDatabase) -> None:
         self._db = db
         self._db.execute_script(_LEDGER_SCHEMA_SQL)
+        self._ensure_run_columns()
+
+    def _ensure_run_columns(self) -> None:
+        with self._db.transaction() as conn:
+            existing = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(floral_recall_runs)")
+            }
+            for column, ddl in _RUN_COLUMN_MIGRATIONS.items():
+                if column not in existing:
+                    conn.execute(ddl)
 
     def record_ranked_run(self, result: RankedBouquetResult) -> LedgerRunRecord:
         vase_cnt, flight_cnt, quota_cnt = verify_result_conservation(result)
         dropped_total = vase_cnt + flight_cnt + quota_cnt
         metric_status = str(result.metrics.get("status_code", "UNKNOWN"))
+        deliverable_origins = ",".join(
+            sorted({o.origin_hub.upper() for o in result.deliverable_offers})
+        )
 
         with self._db.transaction() as conn:
             conn.execute("DELETE FROM floral_drop_details WHERE run_id = ?", (result.run_id,))
@@ -116,8 +166,9 @@ class FloralDropLedgerStore:
                     recalled_count, deliverable_count, dropped_total,
                     dropped_vase_embargo, dropped_flight_suspended, dropped_packing_quota,
                     conservation_verified, cache_status,
-                    embargo_fingerprint, route_fingerprint, policy_fingerprint, metric_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    embargo_fingerprint, route_fingerprint, policy_fingerprint, metric_status,
+                    outbound_status, release_status, deliverable_origin_hubs
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     query_id=excluded.query_id,
                     florist_id=excluded.florist_id,
@@ -134,7 +185,10 @@ class FloralDropLedgerStore:
                     embargo_fingerprint=excluded.embargo_fingerprint,
                     route_fingerprint=excluded.route_fingerprint,
                     policy_fingerprint=excluded.policy_fingerprint,
-                    metric_status=excluded.metric_status
+                    metric_status=excluded.metric_status,
+                    outbound_status=excluded.outbound_status,
+                    release_status=excluded.release_status,
+                    deliverable_origin_hubs=excluded.deliverable_origin_hubs
                 """,
                 (
                     result.run_id,
@@ -154,6 +208,9 @@ class FloralDropLedgerStore:
                     result.route_fingerprint,
                     result.policy_fingerprint,
                     metric_status,
+                    OUTBOUND_PENDING,
+                    RELEASE_RELEASED,
+                    deliverable_origins,
                 ),
             )
             for drop in result.dropped_lots:
@@ -199,6 +256,131 @@ class FloralDropLedgerStore:
             metric_status=metric_status,
         )
 
+    # ------------------------------------------------------------------
+    # outbound state + late-suspension recall sweep
+    # ------------------------------------------------------------------
+    def mark_outbound(self, run_id: str) -> LedgerRunRecord:
+        """Mark a released run as shipped (出库); shipped runs keep original vouchers."""
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE floral_recall_runs SET outbound_status = ? WHERE run_id = ?",
+                (OUTBOUND_SHIPPED, run_id),
+            )
+            if cursor.rowcount == 0:
+                raise KeyError(f"Unknown ledger run_id: {run_id}")
+        return self.load_runs(run_id=run_id)[0]
+
+    def recall_late_suspension(
+        self,
+        *,
+        origin_hub: str,
+        dest_hub: str,
+        effective_from: str,
+        effective_to: str,
+        rule_id: str,
+        reason_detail: str = "",
+    ) -> LateSuspensionRecallReport:
+        """ guard: a late-arriving suspension recalls unshipped releases inside its
+        half-open window even when the window starts earlier; shipped runs keep
+        their original vouchers and only collect a VOUCHER_RETAINED audit record."""
+        o_hub = origin_hub.upper()
+        d_hub = dest_hub.upper()
+        from_ep = parse_iso_utc_epoch(effective_from)
+        to_ep = parse_iso_utc_epoch(effective_to)
+        if from_ep >= to_ep:
+            raise ValueError("recall window must satisfy effective_from < effective_to")
+        window_from_iso = to_iso_utc(from_ep)
+        window_to_iso = to_iso_utc(to_ep)
+        detail = reason_detail or f"Late suspension {rule_id} covers released window"
+
+        recalled: list[str] = []
+        retained: list[str] = []
+        records: list[ReleaseRecallRecord] = []
+
+        with self._db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, as_of_ts, outbound_status, deliverable_origin_hubs
+                FROM floral_recall_runs
+                WHERE dest_hub = ? AND release_status = ?
+                ORDER BY run_id ASC
+                """,
+                (d_hub, RELEASE_RELEASED),
+            ).fetchall()
+            for row in rows:
+                as_of_ep = parse_iso_utc_epoch(str(row["as_of_ts"]))
+                if not (from_ep <= as_of_ep < to_ep):
+                    continue
+                origins = {
+                    o.strip().upper()
+                    for o in str(row["deliverable_origin_hubs"]).split(",")
+                    if o.strip()
+                }
+                if o_hub not in origins:
+                    continue
+                run_id = str(row["run_id"])
+                outbound = str(row["outbound_status"])
+                if outbound == OUTBOUND_SHIPPED:
+                    action = RECALL_ACTION_VOUCHER_RETAINED
+                    retained.append(run_id)
+                else:
+                    action = RECALL_ACTION_UNSHIPPED
+                    recalled.append(run_id)
+                    conn.execute(
+                        "UPDATE floral_recall_runs SET release_status = ? WHERE run_id = ?",
+                        (RELEASE_RECALLED, run_id),
+                    )
+                cursor = conn.execute(
+                    """
+                    INSERT INTO floral_release_recalls (
+                        run_id, rule_id, origin_hub, dest_hub,
+                        window_from, window_to, action, outbound_status,
+                        reason_detail, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        rule_id,
+                        o_hub,
+                        d_hub,
+                        window_from_iso,
+                        window_to_iso,
+                        action,
+                        outbound,
+                        detail,
+                        to_iso_utc(time.time()),
+                    ),
+                )
+                records.append(
+                    ReleaseRecallRecord(
+                        recall_id=int(cursor.lastrowid),
+                        run_id=run_id,
+                        rule_id=rule_id,
+                        origin_hub=o_hub,
+                        dest_hub=d_hub,
+                        window_from=window_from_iso,
+                        window_to=window_to_iso,
+                        action=action,
+                        outbound_status=outbound,
+                        reason_detail=detail,
+                        created_at=to_iso_utc(time.time()),
+                    )
+                )
+
+        return LateSuspensionRecallReport(
+            rule_id=rule_id,
+            origin_hub=o_hub,
+            dest_hub=d_hub,
+            window_from=window_from_iso,
+            window_to=window_to_iso,
+            recalled_run_ids=tuple(recalled),
+            voucher_retained_run_ids=tuple(retained),
+            records=tuple(records),
+        )
+
+    # ------------------------------------------------------------------
+    # reads
+    # ------------------------------------------------------------------
     def load_runs(self, run_id: str | None = None) -> list[LedgerRunRecord]:
         if run_id:
             rows = self._db.fetch_all(
@@ -228,6 +410,8 @@ class FloralDropLedgerStore:
                 route_fingerprint=str(r["route_fingerprint"]),
                 policy_fingerprint=str(r["policy_fingerprint"]),
                 metric_status=str(r["metric_status"]),
+                outbound_status=str(r.get("outbound_status", OUTBOUND_PENDING)),
+                release_status=str(r.get("release_status", RELEASE_RELEASED)),
             )
             for r in rows
         ]
@@ -240,9 +424,37 @@ class FloralDropLedgerStore:
             )
         return self._db.fetch_all("SELECT * FROM floral_drop_details ORDER BY id ASC")
 
+    def load_recalls(self, run_id: str | None = None) -> list[ReleaseRecallRecord]:
+        if run_id:
+            rows = self._db.fetch_all(
+                "SELECT * FROM floral_release_recalls WHERE run_id = ? ORDER BY recall_id ASC",
+                (run_id,),
+            )
+        else:
+            rows = self._db.fetch_all(
+                "SELECT * FROM floral_release_recalls ORDER BY recall_id ASC"
+            )
+        return [
+            ReleaseRecallRecord(
+                recall_id=int(r["recall_id"]),
+                run_id=str(r["run_id"]),
+                rule_id=str(r["rule_id"]),
+                origin_hub=str(r["origin_hub"]),
+                dest_hub=str(r["dest_hub"]),
+                window_from=str(r["window_from"]),
+                window_to=str(r["window_to"]),
+                action=str(r["action"]),
+                outbound_status=str(r["outbound_status"]),
+                reason_detail=str(r["reason_detail"]),
+                created_at=str(r["created_at"]),
+            )
+            for r in rows
+        ]
+
     def build_summary(self, run_id: str | None = None) -> LedgerSummaryReport:
         runs = self.load_runs(run_id=run_id)
         details = self.load_drop_details(run_id=run_id)
+        recalls = self.load_recalls(run_id=run_id)
         by_category: dict[str, int] = {
             DROP_CAT_VASE_EMBARGO: 0,
             DROP_CAT_FLIGHT_SUSPENDED: 0,
@@ -262,6 +474,8 @@ class FloralDropLedgerStore:
             r.conservation_verified and (r.recalled_count == r.deliverable_count + r.dropped_total)
             for r in runs
         )
+        recalled_unshipped = sum(1 for r in recalls if r.action == RECALL_ACTION_UNSHIPPED)
+        voucher_retained = sum(1 for r in recalls if r.action == RECALL_ACTION_VOUCHER_RETAINED)
 
         return LedgerSummaryReport(
             total_runs=len(runs),
@@ -272,6 +486,8 @@ class FloralDropLedgerStore:
             dropped_by_origin_hub=by_origin,
             all_runs_conserved=all_conserved,
             runs=tuple(runs),
+            recalled_unshipped_count=recalled_unshipped,
+            voucher_retained_count=voucher_retained,
         )
 
     def export_atomic_json(
@@ -281,9 +497,11 @@ class FloralDropLedgerStore:
     ) -> LedgerExportReceipt:
         summary = self.build_summary(run_id=run_id)
         details = self.load_drop_details(run_id=run_id)
+        recalls = self.load_recalls(run_id=run_id)
         payload = {
             "ledger_summary": summary.to_dict(),
             "drop_details": details,
+            "release_recalls": [r.to_dict() for r in recalls],
         }
         dest = atomic_write_json(target_path, payload)
         digest = compute_payload_digest(payload)

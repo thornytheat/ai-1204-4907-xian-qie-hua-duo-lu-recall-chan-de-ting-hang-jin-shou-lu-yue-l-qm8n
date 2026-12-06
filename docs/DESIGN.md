@@ -36,6 +36,10 @@
 | 空集与零正样本安全评测 | 恶劣天气停航或超大订单导致可履约候选归零或相关集为空；直觉处理易导致：直接算 Precision/Recall/F1/NDCG 抛出除零异常或报虚假 `1.0` | 显式区分 `ZERO_DELIVERABLE`、`EMPTY_GROUND_TRUTH`、`EMPTY_RECALL_POOL` 状态码与零安全指标 | `src/flower_cold_recall/packing_quota_filter/quota_evaluator.py:167` | `tests/test_packing_quota_filter.py::TestPackingQuotaFilter::test_zero_deliverable_and_empty_ground_truth_safe_metrics` |
 | 多路异构分数融合与位置纠偏 | BM25、余弦与复购量纲差异大，且尾部优质花材历史曝光偏低；直觉处理易导致：原始分直接相加被高量纲路垄断，且尾部优质品种难以翻身 | 采用中位秩分位数校准 + RRF 秩融合（单路放大 1000 倍排序不变）叠加 IPS 逆倾向位置纠偏 | `src/flower_cold_recall/hybrid_flower_fusion/rank_calibrator.py:92` | `tests/test_hybrid_flower_fusion.py::TestHybridFlowerFusion::test_channel_constant_scaling_invariance_rrf_and_quantile` |
 | 版本与参数变更缓存自动失效 | 上游禁售表、停航规则或融合超参更新后复用陈旧召回缓存；直觉处理易导致：已禁售/已停航花材继续留在缓存推荐单中且无法发现计算图成环 | 组合代码版本+查询+策略+禁售指纹+航线指纹+配额摘要作缓存键，变更即失效重算并校验阶段 DAG 无环 | `src/flower_cold_recall/bouquet_recall_ranker/fulfillment_ranker.py:80` | `tests/test_bouquet_recall_ranker.py::TestBouquetRecallRanker::test_cache_invalidation_on_embargo_and_route_fingerprint_change` |
+| 复航令与补发停航令的生效边界 | 复航指令一到即放开查花可减轻田头积压，却可能撞上稍后补来的停航令；统一压着观察又增加花期损耗 | 按 `(command_seq, priority)` 裁定复航令能否接管命中停航时段：序号更新且优先级不低于全部命中停航令才放行；后补停航令序号更大必然重新停航，裁决说明写入冲突报告 | `src/flower_cold_recall/flight_route_gate/route_arbiter.py:120` | `tests/test_flight_route_gate.py::TestRouteCommandGate::test_late_arriving_suspend_re_overrides_earlier_resume` |
+| 并发改令/撤令的版本冲突 | 并发改令或撤令携带旧版本指纹；直觉处理易导致：旧版本覆盖当前航线状态且变更记录丢失 | 指令携带 `expected_fingerprint` 乐观校验，不一致即拒绝（`STALE_VERSION_CONFLICT`）且不改状态；全部指令（含被拒绝）追加写入 `flight_route_change_log`；撤令规则置 `WITHDRAWN` 留痕不删除 | `src/flower_cold_recall/flight_route_gate/route_arbiter.py:439` | `tests/test_flight_route_gate.py::TestRouteCommandGate::test_stale_expected_fingerprint_rejected_without_overwriting_state` |
+| 晚到停航令的放行收回 | 停航记录晚到但生效时间更早，已放行花单去向不明；直觉处理易导致：未出库放行继续装货或已出库凭证被篡改 | 台账运行记录携带出库/放行状态：命中停航窗口的未出库（`PENDING_OUTBOUND`）运行收回为 `RECALLED`，已出库（`SHIPPED`）保留原凭证仅追加 `VOUCHER_RETAINED` 审计记录，收回记录持久化并随原子 JSON 导出 | `src/flower_cold_recall/floral_drop_ledger/conservation_store.py:273` | `tests/test_floral_drop_ledger.py::TestLateSuspensionRecall::test_unshipped_release_recalled_shipped_voucher_retained` |
+| 单次寻源的航线判断一致性 | 同一寻源运行内多条航线分别评估，中途航线状态变更导致花单与台账混用变更前后判断 | M6 经 `evaluate_routes_snapshot` 在单一事务内读取航线指纹与全部航线裁决，花单与台账共用同一 `route_fingerprint`，指纹漂移即重建缓存键重算 | `src/flower_cold_recall/bouquet_recall_ranker/service.py:171` | `tests/test_flight_route_gate.py::TestRouteCommandGate::test_snapshot_evaluation_uses_single_consistent_route_state` |
 
 ## 4. 核心不变式与一致性约束
 
@@ -43,6 +47,9 @@
 - 缩放与顺序不变量：将任意单路正向原始分乘以任意常数 `c > 0` 后，融合排序与融合分差值 `< 1e-12`；打乱同航线多条并发规则顺序后，胜出规则与被遮蔽规则清单完全一致。
 - 数值精度不变量：`±500` 极端 Logits 下的 `stable_logsumexp` 相对 50 位 `Decimal` 参考基线绝对误差 `< 1e-9`，且 Softmax 概率和满足 `|sum(p) - 1.0| < 1e-9`。
 - 跨模块指纹传播不变量：`vase_life_embargo` 发布或撤销版本后自动同步 `flight_route_gate` 绑定指纹，并在下次 `bouquet_recall_ranker` 检索时触发 `MISS_INVALIDATED` 重算与 `floral_drop_ledger` 更新落账。
+- 航线指令时序不变量：`command_seq` 单调递增刻画指令到达顺序；复航令仅在序号严格更新且优先级不低于全部命中停航令时接管停航时段，后补停航令必然重新接管；携带旧 `expected_fingerprint` 的指令永不改变当前航线状态，且全部指令在 `flight_route_change_log` 留痕。
+- 放行收回不变量：晚到停航令仅收回 `PENDING_OUTBOUND` 放行结果（置 `RECALLED`），`SHIPPED` 运行保留原凭证并追加 `VOUCHER_RETAINED` 审计；收回不改变原始守恒计数。
+- 同源快照不变量：同一次寻源出单的全部航线裁决来自 `evaluate_routes_snapshot` 单事务快照，花单与台账记录的 `route_fingerprint` 完全一致。
 
 ## 5. 运行边界与非目标范围
 

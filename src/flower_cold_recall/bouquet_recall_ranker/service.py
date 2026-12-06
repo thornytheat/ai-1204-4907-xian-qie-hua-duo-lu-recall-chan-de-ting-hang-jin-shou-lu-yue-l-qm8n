@@ -147,7 +147,6 @@ class BouquetRecallRankerService:
         )
 
         embargo_decisions = {}
-        route_decisions = {}
         packing_specs = {}
         packing_results = {}
 
@@ -159,13 +158,39 @@ class BouquetRecallRankerService:
                 base_vase_hours=lot.base_vase_hours,
                 min_vase_hours=query.min_vase_hours,
             )
+
+        # Snapshot guard: every route judgment inside one sourcing run is read from a
+        # single persisted route state, so the bouquet order and the drop ledger never
+        # mix pre-change and post-change route evaluations.
+        route_pairs = sorted(
+            {
+                (recall_bundle.eligible_lots[c.lot_id].origin_hub.upper(), query.dest_hub.upper())
+                for c in fusion_outcome.candidates
+            }
+        )
+        snapshot = self._route_gate.evaluate_routes_snapshot(route_pairs, query.query_ts)
+        route_decisions = {
+            origin: decision for (origin, _dest), decision in snapshot.decision_map().items()
+        }
+        if snapshot.route_fingerprint != route_fp:
+            route_fp = snapshot.route_fingerprint
+            invalidated_reason = (
+                f"{invalidated_reason},route_fingerprint_changed"
+                if invalidated_reason
+                else "route_fingerprint_changed"
+            )
+            cache_key = self._cache.build_cache_key(
+                code_version=code_ver,
+                query_digest=query_digest,
+                policy_fingerprint=policy_fp,
+                embargo_fingerprint=embargo_fp,
+                route_fingerprint=route_fp,
+                quota_fingerprint=quota_fp,
+            )
+
+        for candidate in fusion_outcome.candidates:
+            lot = recall_bundle.eligible_lots[candidate.lot_id]
             origin_key = lot.origin_hub.upper()
-            if origin_key not in route_decisions:
-                route_decisions[origin_key] = self._route_gate.evaluate_route(
-                    origin_hub=origin_key,
-                    dest_hub=query.dest_hub.upper(),
-                    as_of_ts=query.query_ts,
-                )
             route_dec = route_decisions[origin_key]
             spec = PackingCandidateSpec(
                 lot_id=lot.lot_id,

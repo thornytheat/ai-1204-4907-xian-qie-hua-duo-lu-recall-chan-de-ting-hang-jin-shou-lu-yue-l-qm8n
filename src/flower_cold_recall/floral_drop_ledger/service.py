@@ -8,7 +8,13 @@ from typing import Any
 from ..bouquet_recall_ranker.contracts import RankedBouquetResult
 from ..core.coldchain_db import ColdChainDatabase
 from .conservation_store import FloralDropLedgerStore, verify_result_conservation
-from .contracts import LedgerExportReceipt, LedgerRunRecord, LedgerSummaryReport
+from .contracts import (
+    LateSuspensionRecallReport,
+    LedgerExportReceipt,
+    LedgerRunRecord,
+    LedgerSummaryReport,
+    ReleaseRecallRecord,
+)
 
 
 class FloralDropLedgerService:
@@ -19,6 +25,31 @@ class FloralDropLedgerService:
 
     def record(self, result: RankedBouquetResult) -> LedgerRunRecord:
         return self._store.record_ranked_run(result)
+
+    def mark_outbound(self, run_id: str) -> LedgerRunRecord:
+        return self._store.mark_outbound(run_id)
+
+    def recall_late_suspension(
+        self,
+        *,
+        origin_hub: str,
+        dest_hub: str,
+        effective_from: str,
+        effective_to: str,
+        rule_id: str,
+        reason_detail: str = "",
+    ) -> LateSuspensionRecallReport:
+        return self._store.recall_late_suspension(
+            origin_hub=origin_hub,
+            dest_hub=dest_hub,
+            effective_from=effective_from,
+            effective_to=effective_to,
+            rule_id=rule_id,
+            reason_detail=reason_detail,
+        )
+
+    def list_recalls(self, run_id: str | None = None) -> list[ReleaseRecallRecord]:
+        return self._store.load_recalls(run_id=run_id)
 
     def summary(self, run_id: str | None = None) -> LedgerSummaryReport:
         return self._store.build_summary(run_id=run_id)

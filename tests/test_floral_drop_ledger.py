@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
@@ -17,6 +18,11 @@ from flower_cold_recall.bouquet_recall_ranker import (
 )
 from flower_cold_recall.core import ColdChainDatabase
 from flower_cold_recall.floral_drop_ledger import (
+    OUTBOUND_SHIPPED,
+    RECALL_ACTION_UNSHIPPED,
+    RECALL_ACTION_VOUCHER_RETAINED,
+    RELEASE_RECALLED,
+    RELEASE_RELEASED,
     ConservationAuditError,
     FloralDropLedgerService,
 )
@@ -162,6 +168,119 @@ class TestFloralDropLedger(unittest.TestCase):
         summary = reopened.summary()
         self.assertEqual(summary.total_runs, 1)
         self.assertEqual(summary.runs[0].run_id, "RUN-WAL")
+
+
+class TestLateSuspensionRecall(unittest.TestCase):
+    """Guards for late-arriving suspension recall over released (unshipped) runs."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="fcr_m7_recall_")
+        self.db_path = Path(self._tmp.name) / "ledger_recall.sqlite3"
+        self.db = ColdChainDatabase(self.db_path)
+        self.service = FloralDropLedgerService(self.db)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _record(self, run_id: str, *, origin: str = "YXI", as_of: str = "2026-12-04T08:30:00Z") -> None:
+        base = _make_ranked_result(run_id)
+        offers = tuple(replace(o, origin_hub=origin) for o in base.deliverable_offers)
+        self.service.record(replace(base, deliverable_offers=offers, as_of_ts=as_of))
+
+    def _recall(self, **overrides) -> object:
+        params = {
+            "origin_hub": "YXI",
+            "dest_hub": "SHA",
+            "effective_from": "2026-12-04T06:00:00Z",
+            "effective_to": "2026-12-04T12:00:00Z",
+            "rule_id": "FLT-LATE-01",
+            "reason_detail": "晚到停航补录",
+        }
+        params.update(overrides)
+        return self.service.recall_late_suspension(**params)
+
+    def test_unshipped_release_recalled_shipped_voucher_retained(self) -> None:
+        self._record("RUN-SHIP")
+        self._record("RUN-PEND")
+        self.service.mark_outbound("RUN-SHIP")
+
+        report = self._recall()
+        self.assertEqual(report.recalled_run_ids, ("RUN-PEND",))
+        self.assertEqual(report.voucher_retained_run_ids, ("RUN-SHIP",))
+
+        shipped = self.service.list_runs(run_id="RUN-SHIP")[0]
+        self.assertEqual(shipped.outbound_status, OUTBOUND_SHIPPED)
+        self.assertEqual(shipped.release_status, RELEASE_RELEASED)
+
+        pending = self.service.list_runs(run_id="RUN-PEND")[0]
+        self.assertEqual(pending.release_status, RELEASE_RECALLED)
+
+        recalls = self.service.list_recalls()
+        self.assertEqual(len(recalls), 2)
+        by_run = {r.run_id: r for r in recalls}
+        self.assertEqual(by_run["RUN-SHIP"].action, RECALL_ACTION_VOUCHER_RETAINED)
+        self.assertEqual(by_run["RUN-PEND"].action, RECALL_ACTION_UNSHIPPED)
+
+        # A second sweep does not double-recall an already recalled run.
+        second = self._recall()
+        self.assertEqual(second.recalled_run_ids, ())
+        self.assertEqual(second.voucher_retained_run_ids, ("RUN-SHIP",))
+
+    def test_recall_scope_respects_window_dest_and_origin(self) -> None:
+        self._record("RUN-IN", origin="YXI", as_of="2026-12-04T08:30:00Z")
+        self._record("RUN-EARLY", origin="YXI", as_of="2026-12-04T05:00:00Z")
+        self._record("RUN-EDGE", origin="YXI", as_of="2026-12-04T12:00:00Z")
+        self._record("RUN-ORIGIN", origin="CAN", as_of="2026-12-04T08:30:00Z")
+
+        report = self._recall()
+        self.assertEqual(report.recalled_run_ids, ("RUN-IN",))
+        untouched = {
+            r.run_id: r.release_status
+            for r in self.service.list_runs()
+            if r.run_id != "RUN-IN"
+        }
+        self.assertEqual(
+            untouched,
+            {"RUN-EARLY": RELEASE_RELEASED, "RUN-EDGE": RELEASE_RELEASED, "RUN-ORIGIN": RELEASE_RELEASED},
+        )
+
+    def test_recall_records_persist_and_summary_and_export_stay_conserved(self) -> None:
+        self._record("RUN-A")
+        self._record("RUN-B")
+        self.service.mark_outbound("RUN-A")
+        self._recall()
+
+        summary = self.service.summary()
+        self.assertTrue(summary.all_runs_conserved)
+        self.assertEqual(
+            summary.total_recalled,
+            summary.total_deliverable + summary.total_dropped,
+        )
+        self.assertEqual(summary.recalled_unshipped_count, 1)
+        self.assertEqual(summary.voucher_retained_count, 1)
+
+        reopened = FloralDropLedgerService(ColdChainDatabase(self.db_path))
+        self.assertEqual(len(reopened.list_recalls()), 2)
+        self.assertEqual(
+            reopened.list_runs(run_id="RUN-B")[0].release_status,
+            RELEASE_RECALLED,
+        )
+
+        out_path = Path(self._tmp.name) / "export_with_recalls.json"
+        receipt = reopened.export_json(out_path)
+        self.assertTrue(receipt.conservation_exact)
+        payload = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(payload["release_recalls"]), 2)
+        self.assertEqual(payload["ledger_summary"]["recalled_unshipped_count"], 1)
+
+    def test_mark_outbound_unknown_run_and_invalid_window_rejected(self) -> None:
+        with self.assertRaises(KeyError):
+            self.service.mark_outbound("RUN-MISSING")
+        with self.assertRaises(ValueError):
+            self._recall(
+                effective_from="2026-12-04T12:00:00Z",
+                effective_to="2026-12-04T06:00:00Z",
+            )
 
 
 if __name__ == "__main__":

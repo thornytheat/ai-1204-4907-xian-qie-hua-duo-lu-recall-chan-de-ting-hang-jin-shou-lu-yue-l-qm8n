@@ -6,7 +6,16 @@ from typing import Any, Sequence
 
 from ..core.coldchain_db import ColdChainDatabase, parse_iso_utc_epoch
 from ..vase_life_embargo.contracts import EmbargoSnapshotSummary
-from .contracts import FlightRouteDecision, FlightSuspensionRule
+from .contracts import (
+    COMMAND_UPSERT_RULE,
+    COMMAND_WITHDRAW_RULE,
+    FlightRouteDecision,
+    FlightSuspensionRule,
+    RouteChangeRecord,
+    RouteCommand,
+    RouteCommandResult,
+    RouteSnapshotEvaluation,
+)
 from .route_arbiter import (
     FlightRouteRuleStore,
     arbitrate_matching_rules,
@@ -61,6 +70,52 @@ class FlightRouteGateService:
     def upsert_rule(self, rule: FlightSuspensionRule) -> str:
         return self._store.upsert_rules([rule])
 
+    # ------------------------------------------------------------------
+    # version-guarded commands (改令/撤令) with append-only change log
+    # ------------------------------------------------------------------
+    def apply_command(self, command: RouteCommand) -> RouteCommandResult:
+        return self._store.apply_command(command)
+
+    def apply_commands(self, commands: Sequence[RouteCommand]) -> list[RouteCommandResult]:
+        return [self._store.apply_command(cmd) for cmd in commands]
+
+    def upsert_rule_guarded(
+        self,
+        rule: FlightSuspensionRule,
+        *,
+        expected_fingerprint: str | None = None,
+        issued_at: str = "",
+    ) -> RouteCommandResult:
+        return self._store.apply_command(
+            RouteCommand(
+                command_type=COMMAND_UPSERT_RULE,
+                rule=rule,
+                rule_id=rule.rule_id,
+                expected_fingerprint=expected_fingerprint,
+                issued_at=issued_at,
+            )
+        )
+
+    def withdraw_rule(
+        self,
+        rule_id: str,
+        *,
+        expected_fingerprint: str | None = None,
+    ) -> RouteCommandResult:
+        return self._store.apply_command(
+            RouteCommand(
+                command_type=COMMAND_WITHDRAW_RULE,
+                rule_id=rule_id,
+                expected_fingerprint=expected_fingerprint,
+            )
+        )
+
+    def list_change_log(self, rule_id: str | None = None) -> list[RouteChangeRecord]:
+        return self._store.list_change_log(rule_id=rule_id)
+
+    # ------------------------------------------------------------------
+    # evaluation
+    # ------------------------------------------------------------------
     def evaluate_route(
         self,
         origin_hub: str,
@@ -77,6 +132,31 @@ class FlightRouteGateService:
             rules=rules,
             route_fingerprint=route_fp,
             bound_embargo_fingerprint=bound_embargo_fp,
+        )
+
+    def evaluate_routes_snapshot(
+        self,
+        pairs: Sequence[tuple[str, str]],
+        as_of_ts: str,
+    ) -> RouteSnapshotEvaluation:
+        """Evaluate all route pairs against one consistent persisted route state."""
+        route_fp, embargo_fp, rules_by_pair = self._store.read_snapshot(pairs)
+        decisions = tuple(
+            arbitrate_matching_rules(
+                origin_hub=origin,
+                dest_hub=dest,
+                as_of_ts=as_of_ts,
+                rules=rules_by_pair[(origin, dest)],
+                route_fingerprint=route_fp,
+                bound_embargo_fingerprint=embargo_fp,
+            )
+            for (origin, dest) in sorted(rules_by_pair.keys())
+        )
+        return RouteSnapshotEvaluation(
+            as_of_ts=as_of_ts,
+            route_fingerprint=route_fp,
+            bound_embargo_fingerprint=embargo_fp,
+            decisions=decisions,
         )
 
     def audit_boundary_timestamps(
@@ -106,8 +186,14 @@ class FlightRouteGateService:
         self,
         origin_hub: str | None = None,
         dest_hub: str | None = None,
+        *,
+        include_withdrawn: bool = False,
     ) -> list[FlightSuspensionRule]:
-        return self._store.list_rules(origin_hub=origin_hub, dest_hub=dest_hub)
+        return self._store.list_rules(
+            origin_hub=origin_hub,
+            dest_hub=dest_hub,
+            include_withdrawn=include_withdrawn,
+        )
 
     def active_fingerprint(self) -> str:
         return self._store.compute_route_fingerprint()

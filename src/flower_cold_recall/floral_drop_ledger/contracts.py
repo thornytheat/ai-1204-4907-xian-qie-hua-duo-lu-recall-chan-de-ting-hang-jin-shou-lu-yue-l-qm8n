@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
 class ConservationAuditError(ValueError):
     """Raised when recalled != deliverable + sum(dropped_by_category)."""
+
+
+OUTBOUND_PENDING = "PENDING_OUTBOUND"
+OUTBOUND_SHIPPED = "SHIPPED"
+
+RELEASE_RELEASED = "RELEASED"
+RELEASE_RECALLED = "RECALLED"
+
+RECALL_ACTION_UNSHIPPED = "RECALLED_UNSHIPPED"
+RECALL_ACTION_VOUCHER_RETAINED = "VOUCHER_RETAINED"
 
 
 @dataclass(frozen=True)
@@ -29,6 +39,8 @@ class LedgerRunRecord:
     route_fingerprint: str
     policy_fingerprint: str
     metric_status: str
+    outbound_status: str = OUTBOUND_PENDING
+    release_status: str = RELEASE_RELEASED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +61,68 @@ class LedgerRunRecord:
             "route_fingerprint": self.route_fingerprint,
             "policy_fingerprint": self.policy_fingerprint,
             "metric_status": self.metric_status,
+            "outbound_status": self.outbound_status,
+            "release_status": self.release_status,
+        }
+
+
+@dataclass(frozen=True)
+class ReleaseRecallRecord:
+    """Audit record for a late-suspension recall sweep over released runs."""
+
+    recall_id: int
+    run_id: str
+    rule_id: str
+    origin_hub: str
+    dest_hub: str
+    window_from: str
+    window_to: str
+    action: str
+    outbound_status: str
+    reason_detail: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "recall_id": self.recall_id,
+            "run_id": self.run_id,
+            "rule_id": self.rule_id,
+            "origin_hub": self.origin_hub,
+            "dest_hub": self.dest_hub,
+            "window_from": self.window_from,
+            "window_to": self.window_to,
+            "action": self.action,
+            "outbound_status": self.outbound_status,
+            "reason_detail": self.reason_detail,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class LateSuspensionRecallReport:
+    """Outcome of recalling unshipped releases after a late-arriving suspension."""
+
+    rule_id: str
+    origin_hub: str
+    dest_hub: str
+    window_from: str
+    window_to: str
+    recalled_run_ids: tuple[str, ...] = field(default_factory=tuple)
+    voucher_retained_run_ids: tuple[str, ...] = field(default_factory=tuple)
+    records: tuple[ReleaseRecallRecord, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "origin_hub": self.origin_hub,
+            "dest_hub": self.dest_hub,
+            "window_from": self.window_from,
+            "window_to": self.window_to,
+            "recalled_run_ids": list(self.recalled_run_ids),
+            "voucher_retained_run_ids": list(self.voucher_retained_run_ids),
+            "recalled_unshipped_count": len(self.recalled_run_ids),
+            "voucher_retained_count": len(self.voucher_retained_run_ids),
+            "records": [r.to_dict() for r in self.records],
         }
 
 
@@ -62,6 +136,8 @@ class LedgerSummaryReport:
     dropped_by_origin_hub: dict[str, int]
     all_runs_conserved: bool
     runs: tuple[LedgerRunRecord, ...]
+    recalled_unshipped_count: int = 0
+    voucher_retained_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +149,8 @@ class LedgerSummaryReport:
                 self.total_recalled == self.total_deliverable + self.total_dropped
             ),
             "all_runs_conserved": self.all_runs_conserved,
+            "recalled_unshipped_count": self.recalled_unshipped_count,
+            "voucher_retained_count": self.voucher_retained_count,
             "dropped_by_category": dict(sorted(self.dropped_by_category.items())),
             "dropped_by_origin_hub": dict(sorted(self.dropped_by_origin_hub.items())),
             "runs": [r.to_dict() for r in self.runs],

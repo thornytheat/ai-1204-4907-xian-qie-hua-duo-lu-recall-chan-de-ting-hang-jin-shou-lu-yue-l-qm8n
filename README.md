@@ -10,11 +10,11 @@
 
 1. `floral_query_matcher`：花材品种/颜色/等级多路召回，严格按 `harvest_ts < query_ts` 与 `order_ts < query_ts` 拟合历史统计量，杜绝未来批次与未来订单穿越。
 2. `hybrid_flower_fusion`：多路异构分数经验分位数校准与 RRF 秩融合（单路原始分放大任意正倍数排序完全不变），结合极值平移 LogSumExp/Softmax 稳定计算后验概率。
-3. `flight_route_gate`：产地冷链航空干线停航/延误限箱/包机规则 SQLite WAL 持久化存储，执行显式优先级裁决与严格半开时段 `[effective_from, effective_to)` 归属校验。
+3. `flight_route_gate`：产地冷链航空干线停航/复航/延误限箱/包机规则 SQLite WAL 持久化存储，执行显式优先级裁决与严格半开时段 `[effective_from, effective_to)` 归属校验；复航令按 `(command_seq, priority)` 裁定能否接管停航时段（即令放开、后补停航必然收回）；改令/撤令指令携带 `expected_fingerprint` 乐观校验，全部指令追加落变更日志，撤令规则留痕不删除。
 4. `vase_life_embargo`：采后瓶插期衰败禁售表 SQLite WAL 版本发布，拦截同一批次生效时间窗重叠草稿，并在活跃禁售集合变化时轮换上游指纹并通知下游。
 5. `packing_quota_filter`：冷链装箱数量、冷藏货重与单批可售支数配额校验，以及空命中/零可履约候选下的安全退化评估指标计算。
-6. `bouquet_recall_ranker`：按 `禁售 -> 停航 -> 配额` 依次门控可履约候选，执行 IPS 曝光位置纠偏重排，并基于上游禁售/航线/策略指纹自动失效陈旧缓存。
-7. `floral_drop_ledger`：跨模块召回折损归因台账 SQLite WAL 持久化、精确守恒校验（`recalled == deliverable + dropped_vase_embargo + dropped_flight_suspended + dropped_packing_quota`）与原子 JSON 导出。
+6. `bouquet_recall_ranker`：按 `禁售 -> 停航 -> 配额` 依次门控可履约候选，执行 IPS 曝光位置纠偏重排，并基于上游禁售/航线/策略指纹自动失效陈旧缓存；同一寻源运行的全部航线裁决取自 `evaluate_routes_snapshot` 单事务快照，花单与台账同源。
+7. `floral_drop_ledger`：跨模块召回折损归因台账 SQLite WAL 持久化、精确守恒校验（`recalled == deliverable + dropped_vase_embargo + dropped_flight_suspended + dropped_packing_quota`）与原子 JSON 导出；晚到停航令触发放行收回：未出库运行收回、已出库保留原凭证并落审计记录。
 
 ## 目录结构
 
@@ -46,6 +46,9 @@ PYTHONPATH=src python3 -m flower_cold_recall.cli degraded
 PYTHONPATH=src python3 -m flower_cold_recall.cli embargo
 PYTHONPATH=src python3 -m flower_cold_recall.cli recall --dest-hub SHA --stems 400 --as-of 2026-12-04T08:30:00Z
 PYTHONPATH=src python3 -m flower_cold_recall.cli ledger
+
+# 复航接管、旧版本指令拒绝与晚到停航收回全链路演示
+PYTHONPATH=src python3 -m flower_cold_recall.cli routecmd
 ```
 
 ### 3. 启动标准库 HTTP JSON 服务
@@ -61,10 +64,13 @@ PYTHONPATH=src FCR_PORT=8000 python3 -m flower_cold_recall.api
 - `POST /api/recall/match`：多路历史时点召回
 - `POST /api/fusion/calibrate`：多路分位数 + RRF 融合或 LogSumExp 稳定性校验
 - `GET /api/routes/suspensions`、`POST /api/routes/evaluate`：航线规则查询与时点裁决
+- `POST /api/routes/evaluate_snapshot`：同一寻源运行的多航线单快照一致性评估
+- `POST /api/routes/commands`、`GET /api/routes/changes`：版本护栏改令/撤令指令（含复航接管与晚到停航收回联动）与变更审计日志
 - `GET /api/embargo/versions`、`POST /api/embargo/publish`：瓶插期禁售版本查询与发布
 - `POST /api/packing/filter`：冷链装箱配额校验与零安全指标计算
 - `POST /api/bouquet/rank`：可履约鲜花重排并写入折损台账
 - `GET /api/ledger/summary`、`POST /api/ledger/export`：守恒台账汇总与原子 JSON 导出
+- `POST /api/ledger/outbound`、`GET /api/ledger/recalls`：放行出库登记与晚到停航收回审计记录
 
 ### 4. Docker Compose 部署
 

@@ -97,6 +97,146 @@ class TestEndToEndFlowerRecall(unittest.TestCase):
         self.assertTrue(exp_body["conservation_exact"])
         self.assertTrue(Path(export_file).is_file())
 
+    def test_route_commands_api_resume_takeover_and_late_recall(self) -> None:
+        # Baseline: KMG->SHA is suspended at the sample query timestamp.
+        q = self.runtime.sample_queries[0].to_dict()
+        status0, before = dispatch(
+            "POST",
+            "/api/routes/evaluate",
+            {"origin_hub": "KMG", "dest_hub": "SHA", "as_of_ts": "2026-12-04T08:30:00Z"},
+            runtime=self.runtime,
+        )
+        self.assertEqual(status0, 200)
+        self.assertEqual(before["action"], "SUSPEND")
+
+        # Resume command releases the route immediately (takes over the suspend window).
+        fp = self.runtime.route_gate.active_fingerprint()
+        status1, resume_out = dispatch(
+            "POST",
+            "/api/routes/commands",
+            {
+                "commands": [
+                    {
+                        "command_type": "UPSERT_RULE",
+                        "expected_fingerprint": fp,
+                        "rule": {
+                            "rule_id": "FLT-KMG-SHA-RESUME-E2E",
+                            "origin_hub": "KMG",
+                            "dest_hub": "SHA",
+                            "action": "RESUME",
+                            "priority": 100,
+                            "effective_from": "2026-12-04T06:00:00Z",
+                            "effective_to": "2026-12-04T12:00:00Z",
+                            "reason_code": "FOG_LIFTED_RESUME",
+                            "reason_detail": "复航即令放开",
+                        },
+                    }
+                ]
+            },
+            runtime=self.runtime,
+        )
+        self.assertEqual(status1, 200)
+        self.assertTrue(resume_out["all_accepted"])
+        _, after_resume = dispatch(
+            "POST",
+            "/api/routes/evaluate",
+            {"origin_hub": "KMG", "dest_hub": "SHA", "as_of_ts": "2026-12-04T08:30:00Z"},
+            runtime=self.runtime,
+        )
+        self.assertEqual(after_resume["action"], "RESUME")
+        self.assertTrue(after_resume["deliverable"])
+
+        # Sourcing run releases offers; the ledger record shares the same route snapshot.
+        status2, rank_body = dispatch("POST", "/api/bouquet/rank", {"query": q}, runtime=self.runtime)
+        self.assertEqual(status2, 200)
+        self.assertGreater(rank_body["ranking"]["deliverable_count"], 0)
+        self.assertEqual(
+            rank_body["ledger_record"]["route_fingerprint"],
+            rank_body["ranking"]["route_fingerprint"],
+        )
+        run_id = rank_body["ledger_record"]["run_id"]
+        released_origin = rank_body["ranking"]["deliverable_offers"][0]["origin_hub"]
+
+        # Concurrent command carrying a stale version is rejected with 409 and logged.
+        stale_status, stale_out = dispatch(
+            "POST",
+            "/api/routes/commands",
+            {
+                "commands": [
+                    {
+                        "command_type": "UPSERT_RULE",
+                        "expected_fingerprint": fp,
+                        "rule": {
+                            "rule_id": "FLT-STALE-E2E",
+                            "origin_hub": "KMG",
+                            "dest_hub": "SHA",
+                            "action": "RESUME",
+                            "priority": 120,
+                            "effective_from": "2026-12-04T06:00:00Z",
+                            "effective_to": "2026-12-04T12:00:00Z",
+                            "reason_code": "STALE_REPLAY",
+                        },
+                    }
+                ]
+            },
+            runtime=self.runtime,
+        )
+        self.assertEqual(stale_status, 409)
+        self.assertFalse(stale_out["all_accepted"])
+        self.assertEqual(stale_out["results"][0]["reject_reason"], "STALE_VERSION_CONFLICT")
+
+        # Ship the run, then a late suspension arrives covering the release window:
+        # the shipped run keeps its voucher and only collects a retention record.
+        status3, shipped = dispatch(
+            "POST", "/api/ledger/outbound", {"run_id": run_id}, runtime=self.runtime
+        )
+        self.assertEqual(status3, 200)
+        self.assertEqual(shipped["outbound_status"], "SHIPPED")
+
+        status4, late_out = dispatch(
+            "POST",
+            "/api/routes/commands",
+            {
+                "commands": [
+                    {
+                        "command_type": "UPSERT_RULE",
+                        "expected_fingerprint": self.runtime.route_gate.active_fingerprint(),
+                        "rule": {
+                            "rule_id": "FLT-LATE-E2E",
+                            "origin_hub": released_origin,
+                            "dest_hub": "SHA",
+                            "action": "SUSPEND",
+                            "priority": 100,
+                            "effective_from": "2026-12-04T06:00:00Z",
+                            "effective_to": "2026-12-04T12:00:00Z",
+                            "reason_code": "LATE_SECOND_SUSPENSION",
+                        },
+                    }
+                ]
+            },
+            runtime=self.runtime,
+        )
+        self.assertEqual(status4, 200)
+        recalls = late_out["late_suspension_recalls"]
+        self.assertEqual(len(recalls), 1)
+        self.assertEqual(recalls[0]["voucher_retained_run_ids"], [run_id])
+        self.assertEqual(recalls[0]["recalled_run_ids"], [])
+
+        # Audit surfaces: change log keeps every command; recall records persist.
+        _, changes = dispatch("GET", "/api/routes/changes", runtime=self.runtime)
+        logged = {(c["rule_id"], c["applied"]) for c in changes["changes"]}
+        self.assertIn(("FLT-KMG-SHA-RESUME-E2E", True), logged)
+        self.assertIn(("FLT-STALE-E2E", False), logged)
+        self.assertIn(("FLT-LATE-E2E", True), logged)
+
+        _, recall_body = dispatch("GET", "/api/ledger/recalls", runtime=self.runtime)
+        self.assertEqual(recall_body["recall_count"], 1)
+        self.assertEqual(recall_body["recalls"][0]["action"], "VOUCHER_RETAINED")
+
+        _, summary = dispatch("GET", "/api/ledger/summary", runtime=self.runtime)
+        self.assertTrue(summary["conservation_exact"])
+        self.assertEqual(summary["voucher_retained_count"], 1)
+
     def test_http_embargo_overlap_returns_409_conflict(self) -> None:
         status, body = dispatch(
             "POST",

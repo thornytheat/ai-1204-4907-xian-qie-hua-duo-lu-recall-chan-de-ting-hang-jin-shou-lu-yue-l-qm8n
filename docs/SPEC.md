@@ -37,7 +37,10 @@ core.coldchain_db
 
 - 所有时间戳统一归一化至 UTC 纪元秒（兼容 `Z` 与 `+08:00` 偏移）。
 - 生效窗口均定义为半开区间 `[effective_from, effective_to)`，满足 `from_epoch <= ts_epoch < to_epoch`。
-- M3 航线规则并发冲突按 `(priority DESC, severity DESC, rule_id ASC)` 仲裁，其中动作严重度 `SUSPEND=30 > DELAY_CAP=20 > ALLOW_CHARTER=10`。
+- M3 航线规则并发冲突按 `(priority DESC, severity DESC, rule_id ASC)` 仲裁，其中动作严重度 `SUSPEND=30 > RESUME=25 > DELAY_CAP=20 > ALLOW_CHARTER=10`。
+- M3 复航接管裁定：命中 `RESUME` 规则时，取 `(command_seq, priority, rule_id)` 最大者为复航代表；仅当其 `command_seq` 严格大于且 `priority` 大于等于全部命中 `SUSPEND` 规则时才接管停航时段并放行（`deliverable=true`）；任一停航令更新（`command_seq` 更大）或优先级更高即驳回接管，裁决说明写入冲突报告。
+- M3 指令乐观并发：`UPSERT_RULE` / `WITHDRAW_RULE` 指令可携带 `expected_fingerprint`，与当前航线指纹不一致即拒绝（`STALE_VERSION_CONFLICT`）且不改变航线状态；撤令目标不存在返回 `RULE_NOT_FOUND`；全部指令（含被拒绝）追加写入 `flight_route_change_log`，`WITHDRAWN` 规则退出裁决但永久留痕。
+- M3 快照评估：`evaluate_routes_snapshot` 在单一事务内读取航线指纹与全部航线对规则，保证同一次寻源出单的所有航线判断来自同一版本快照。
 - M4 禁售表在发布新版本前检查同 `lot_id` 活跃记录交集 `max(s1, s2) < min(e1, e2)`；若存在交集则拒绝激活并返回 `OVERLAP_CONFLICT` 及重叠起止时间，同时持久化至 `vase_embargo_conflicts`。
 
 ### 2.4 IPS 位置纠偏与指纹缓存失效（M6）
@@ -64,3 +67,5 @@ recalled_count == deliverable_count
                 + dropped_flight_suspended
                 + dropped_packing_quota
 ```
+
+M7 放行收回契约：台账运行记录携带 `outbound_status`（`PENDING_OUTBOUND` / `SHIPPED`）与 `release_status`（`RELEASED` / `RECALLED`）。晚到停航令触发 `recall_late_suspension` 扫描时，命中 `[effective_from, effective_to)` 半开窗口且放行产地匹配的运行：未出库（`PENDING_OUTBOUND`）收回为 `RECALLED` 并落 `RECALLED_UNSHIPPED` 记录；已出库（`SHIPPED`）保留原凭证，仅追加 `VOUCHER_RETAINED` 审计记录。收回记录持久化于 `floral_release_recalls` 并随原子 JSON 一并导出，守恒计数按原始凭证口径保持不变。

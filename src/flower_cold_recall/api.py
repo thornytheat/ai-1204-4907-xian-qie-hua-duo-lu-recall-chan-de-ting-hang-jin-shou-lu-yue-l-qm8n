@@ -25,7 +25,11 @@ from .floral_query_matcher import (
     FloristOrderHistory,
     FloristSearchQuery,
 )
-from .flight_route_gate import FlightRouteGateService
+from .flight_route_gate import (
+    ACTION_SUSPEND,
+    FlightRouteGateService,
+    RouteCommand,
+)
 from .hybrid_flower_fusion import HybridFlowerFusionService
 from .packing_quota_filter import PackingQuotaFilterService
 from .vase_life_embargo import VaseLifeEmbargoService
@@ -37,12 +41,17 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/fusion/calibrate", "summary": "M2 quantile + RRF calibration and LogSumExp check"},
     {"method": "GET", "path": "/api/routes/suspensions", "summary": "M3 list active cold-chain flight rules"},
     {"method": "POST", "path": "/api/routes/evaluate", "summary": "M3 arbitrate flight route suspension at timestamp"},
+    {"method": "POST", "path": "/api/routes/evaluate_snapshot", "summary": "M3 consistent multi-route snapshot evaluation for one sourcing run"},
+    {"method": "POST", "path": "/api/routes/commands", "summary": "M3 version-guarded upsert/withdraw commands with late-suspension recall"},
+    {"method": "GET", "path": "/api/routes/changes", "summary": "M3 append-only route change audit log"},
     {"method": "GET", "path": "/api/embargo/versions", "summary": "M4 list vase-life embargo versions and conflicts"},
     {"method": "POST", "path": "/api/embargo/publish", "summary": "M4 publish new vase-life embargo version with overlap guard"},
     {"method": "POST", "path": "/api/packing/filter", "summary": "M5 validate carton/weight quotas and zero-safe metrics"},
     {"method": "POST", "path": "/api/bouquet/rank", "summary": "M6 fulfillment-aware bouquet ranking with IPS debias and ledger record"},
     {"method": "GET", "path": "/api/ledger/summary", "summary": "M7 conservation ledger summary and drop attribution breakdown"},
     {"method": "POST", "path": "/api/ledger/export", "summary": "M7 atomic JSON export of conservation ledger"},
+    {"method": "POST", "path": "/api/ledger/outbound", "summary": "M7 mark a released run as shipped (voucher locked)"},
+    {"method": "GET", "path": "/api/ledger/recalls", "summary": "M7 late-suspension recall audit records"},
 )
 
 
@@ -143,6 +152,37 @@ class FloralRecallRuntime:
             "ledger_record": ledger_rec.to_dict() if ledger_rec is not None else None,
         }
 
+    def apply_route_commands(
+        self,
+        commands: list[RouteCommand],
+    ) -> dict[str, Any]:
+        """Apply version-guarded route commands; accepted late SUSPEND commands sweep
+        the ledger so unshipped releases inside their window are recalled while
+        shipped runs keep their original vouchers."""
+        results = self.route_gate.apply_commands(commands)
+        recalls: list[dict[str, Any]] = []
+        for command, result in zip(commands, results):
+            if (
+                result.accepted
+                and command.rule is not None
+                and command.rule.action == ACTION_SUSPEND
+            ):
+                report = self.ledger.recall_late_suspension(
+                    origin_hub=command.rule.origin_hub,
+                    dest_hub=command.rule.dest_hub,
+                    effective_from=command.rule.effective_from,
+                    effective_to=command.rule.effective_to,
+                    rule_id=command.rule.rule_id,
+                    reason_detail=command.rule.reason_detail,
+                )
+                recalls.append(report.to_dict())
+        return {
+            "results": [r.to_dict() for r in results],
+            "all_accepted": all(r.accepted for r in results),
+            "late_suspension_recalls": recalls,
+            "route_fingerprint": self.route_gate.active_fingerprint(),
+        }
+
 
 def dispatch(
     method: str,
@@ -219,6 +259,35 @@ def dispatch(
             )
             return HTTPStatus.OK, decision.to_dict()
 
+        if verb == "POST" and route_path == "/api/routes/evaluate_snapshot":
+            pairs = [
+                (str(item["origin_hub"]), str(item["dest_hub"]))
+                for item in body.get("pairs", [])
+            ]
+            if not pairs:
+                raise ValueError("pairs must contain at least one origin/dest entry")
+            snapshot = runtime.route_gate.evaluate_routes_snapshot(
+                pairs,
+                str(body["as_of_ts"]),
+            )
+            return HTTPStatus.OK, snapshot.to_dict()
+
+        if verb == "POST" and route_path == "/api/routes/commands":
+            commands = [RouteCommand.from_dict(item) for item in body.get("commands", [])]
+            if not commands:
+                raise ValueError("commands must contain at least one route command")
+            outcome = runtime.apply_route_commands(commands)
+            status = HTTPStatus.OK if outcome["all_accepted"] else HTTPStatus.CONFLICT
+            return status, outcome
+
+        if verb == "GET" and route_path == "/api/routes/changes":
+            rule_id = query_params.get("rule_id", [None])[0]
+            changes = runtime.route_gate.list_change_log(rule_id=rule_id)
+            return HTTPStatus.OK, {
+                "change_count": len(changes),
+                "changes": [c.to_dict() for c in changes],
+            }
+
         if verb == "GET" and route_path == "/api/embargo/versions":
             active_only = query_params.get("active_only", ["true"])[0].lower() != "false"
             versions = runtime.embargo.list_versions(active_only=active_only)
@@ -271,6 +340,25 @@ def dispatch(
                 run_id=body.get("run_id"),
             )
             return HTTPStatus.OK, receipt.to_dict()
+
+        if verb == "POST" and route_path == "/api/ledger/outbound":
+            run_id = str(body["run_id"])
+            try:
+                record = runtime.ledger.mark_outbound(run_id)
+            except KeyError as exc:
+                return HTTPStatus.NOT_FOUND, {
+                    "error": "RUN_NOT_FOUND",
+                    "message": str(exc),
+                }
+            return HTTPStatus.OK, record.to_dict()
+
+        if verb == "GET" and route_path == "/api/ledger/recalls":
+            run_id = query_params.get("run_id", [None])[0]
+            recalls = runtime.ledger.list_recalls(run_id=run_id)
+            return HTTPStatus.OK, {
+                "recall_count": len(recalls),
+                "recalls": [r.to_dict() for r in recalls],
+            }
 
         return HTTPStatus.NOT_FOUND, {
             "error": "NOT_FOUND",

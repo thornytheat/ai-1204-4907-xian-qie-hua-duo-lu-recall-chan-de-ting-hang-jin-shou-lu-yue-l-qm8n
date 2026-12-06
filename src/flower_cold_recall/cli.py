@@ -1,8 +1,9 @@
-"""Structured JSON CLI for flower_cold_recall: demo, degraded, embargo, recall, and ledger."""
+"""Structured JSON CLI for flower_cold_recall: demo, degraded, embargo, recall, ledger, and routecmd."""
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
 import tempfile
@@ -11,6 +12,13 @@ from typing import Any, Sequence
 
 from .api import FloralRecallRuntime
 from .core import default_sample_dir
+from .flight_route_gate import (
+    ACTION_RESUME,
+    ACTION_SUSPEND,
+    FlightSuspensionRule,
+    RouteCommand,
+    COMMAND_UPSERT_RULE,
+)
 from .floral_query_matcher import (
     FloralLotProfile,
     FloristOrderHistory,
@@ -160,6 +168,125 @@ def run_degraded_scenarios(db_path: Path, sample_dir: Path) -> dict[str, Any]:
     }
 
 
+def run_route_command_scenario(db_path: Path, sample_dir: Path) -> dict[str, Any]:
+    """Demonstrate resume takeover, stale-version rejection, and late-suspension recall."""
+    runtime = FloralRecallRuntime(db_path=db_path, sample_dir=sample_dir, bootstrap_samples=True)
+    probe_ts = "2026-12-04T08:30:00Z"
+
+    # 1. Baseline: KMG->SHA morning window is suspended by the loaded schedule.
+    before = runtime.route_gate.evaluate_route("KMG", "SHA", probe_ts)
+
+    # 2. Resume command arrives: it releases the route immediately by taking over
+    #    the earlier-issued suspension window (command_seq ordering + priority check).
+    resume_rule = FlightSuspensionRule(
+        rule_id="FLT-KMG-SHA-RESUME-01",
+        origin_hub="KMG",
+        dest_hub="SHA",
+        action=ACTION_RESUME,
+        priority=100,
+        effective_from="2026-12-04T06:00:00Z",
+        effective_to="2026-12-04T12:00:00Z",
+        reason_code="FOG_LIFTED_RESUME",
+        reason_detail="大雾解除复航令，即令即放开查花",
+    )
+    resume_result = runtime.route_gate.upsert_rule_guarded(
+        resume_rule,
+        expected_fingerprint=runtime.route_gate.active_fingerprint(),
+    )
+    after_resume = runtime.route_gate.evaluate_route("KMG", "SHA", probe_ts)
+
+    # 3. Two sourcing runs release KMG lots while the route is open.
+    query_a = runtime.sample_queries[0]
+    query_b = replace(query_a, query_id=f"{query_a.query_id}-B")
+    run_a = runtime.execute_end_to_end_query(query_a, record_ledger=True)
+    run_b = runtime.execute_end_to_end_query(query_b, record_ledger=True)
+    run_a_id = run_a["ledger_record"]["run_id"]
+    run_b_id = run_b["ledger_record"]["run_id"]
+    snapshot_consistent = all(
+        rec["route_fingerprint"] == runtime.route_gate.active_fingerprint()
+        for rec in (run_a["ledger_record"], run_b["ledger_record"])
+    )
+
+    # 4. Run A leaves the warehouse (出库); run B is still pending.
+    runtime.ledger.mark_outbound(run_a_id)
+
+    # 5. A late-arriving suspension covers the same window: unshipped run B is
+    #    recalled, shipped run A keeps its original voucher.
+    late_suspend = FlightSuspensionRule(
+        rule_id="FLT-KMG-SHA-FOG-01-LATE",
+        origin_hub="KMG",
+        dest_hub="SHA",
+        action=ACTION_SUSPEND,
+        priority=100,
+        effective_from="2026-12-04T06:00:00Z",
+        effective_to="2026-12-04T12:00:00Z",
+        reason_code="COLDCHAIN_AIR_SUSPENDED",
+        reason_detail="补发的二次停航令（晚到但生效更早）",
+        max_cartons_override=0,
+    )
+    late_outcome = runtime.apply_route_commands(
+        [
+            RouteCommand(
+                command_type=COMMAND_UPSERT_RULE,
+                rule=late_suspend,
+                rule_id=late_suspend.rule_id,
+                expected_fingerprint=runtime.route_gate.active_fingerprint(),
+            )
+        ]
+    )
+    after_late_suspend = runtime.route_gate.evaluate_route("KMG", "SHA", probe_ts)
+
+    # 6. A concurrent command carrying a stale version is rejected and logged.
+    stale_outcome = runtime.apply_route_commands(
+        [
+            RouteCommand(
+                command_type=COMMAND_UPSERT_RULE,
+                rule=FlightSuspensionRule(
+                    rule_id="FLT-KMG-SHA-STALE-99",
+                    origin_hub="KMG",
+                    dest_hub="SHA",
+                    action=ACTION_RESUME,
+                    priority=120,
+                    effective_from="2026-12-04T06:00:00Z",
+                    effective_to="2026-12-04T12:00:00Z",
+                    reason_code="STALE_REPLAY",
+                    reason_detail="并发改令携带旧版本指纹",
+                ),
+                rule_id="FLT-KMG-SHA-STALE-99",
+                expected_fingerprint=resume_result.previous_fingerprint,
+            )
+        ]
+    )
+
+    ledger_summary = runtime.ledger.summary()
+    run_a_after = runtime.ledger.list_runs(run_id=run_a_id)[0]
+    run_b_after = runtime.ledger.list_runs(run_id=run_b_id)[0]
+    return {
+        "mode": "routecmd",
+        "probe_ts": probe_ts,
+        "baseline_decision": before.to_dict(),
+        "resume_command": resume_result.to_dict(),
+        "after_resume_decision": after_resume.to_dict(),
+        "released_runs": [run_a_id, run_b_id],
+        "snapshot_fingerprint_consistent": snapshot_consistent,
+        "late_suspend_outcome": late_outcome,
+        "after_late_suspend_decision": after_late_suspend.to_dict(),
+        "stale_command_outcome": stale_outcome,
+        "run_states_after_recall": {
+            run_a_id: {
+                "outbound_status": run_a_after.outbound_status,
+                "release_status": run_a_after.release_status,
+            },
+            run_b_id: {
+                "outbound_status": run_b_after.outbound_status,
+                "release_status": run_b_after.release_status,
+            },
+        },
+        "change_log": [c.to_dict() for c in runtime.route_gate.list_change_log()],
+        "ledger_summary": ledger_summary.to_dict(),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flower_cold_recall",
@@ -194,6 +321,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_led.add_argument("--db", default=None, help="SQLite WAL database path")
     p_led.add_argument("--run-id", default=None, help="Optional run ID filter")
     p_led.add_argument("--export", default=None, help="Optional atomic JSON export file path")
+
+    p_cmd = sub.add_parser(
+        "routecmd",
+        help="Demo resume takeover, stale-version rejection and late-suspension recall",
+    )
+    p_cmd.add_argument("--db", default=None, help="SQLite WAL database path")
+    p_cmd.add_argument("--sample-dir", default=None, help="Sample data directory")
     return parser
 
 
@@ -258,6 +392,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.export:
                 receipt = runtime.ledger.export_json(args.export, run_id=args.run_id)
                 output["export_receipt"] = receipt.to_dict()
+        elif args.command == "routecmd":
+            output = run_route_command_scenario(db_path, sample_dir)
         else:
             parser.error(f"Unknown command: {args.command}")
             return 2
